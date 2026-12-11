@@ -73,6 +73,7 @@
 
     operations:
         get_current_state_name(): String { @@:(@@:system.state.name) }
+        get_hyperspaces_remaining(): int { @@:(self.hyperspaces_remaining) }
 
     interface:
         tick(dt: float)
@@ -83,6 +84,7 @@
 
         can_fire(): bool
         can_be_hit(): bool
+        can_hyperspace(): bool
         is_visible(): bool
         is_alive(): bool
         get_lives(): int
@@ -113,21 +115,21 @@
                 -> $Exploding
             }
 
+            # Classic Asteroids: only 3 hyperspace jumps per game.
+            # The FSM owns the count so the driver can't accidentally
+            # burn one — guard with can_hyperspace() before firing.
             hyperspace() {
-                # Plain transition. The "state stack as subroutine"
-                # idiom is overkill here — $Alive is the ONLY caller
-                # of hyperspace, so pop$ would always land here
-                # anyway. See the top-of-file note + the orchestrator's
-                # pause() for where push$/pop$ actually earns its keep
-                # (three in-game children, pop target varies).
-                -> $InHyperspace
+                if self.hyperspaces_remaining > 0:
+                    self.hyperspaces_remaining = self.hyperspaces_remaining - 1
+                    -> $InHyperspace
             }
 
-            can_fire(): bool    { @@:($.cooldown <= 0.0) }
-            can_be_hit(): bool  { @@:(true) }
-            is_visible(): bool  { @@:(true) }
-            is_alive(): bool    { @@:(true) }
-            get_lives(): int    { @@:(self.lives_remaining) }
+            can_fire(): bool       { @@:($.cooldown <= 0.0) }
+            can_be_hit(): bool     { @@:(true) }
+            can_hyperspace(): bool { @@:(self.hyperspaces_remaining > 0) }
+            is_visible(): bool     { @@:(true) }
+            is_alive(): bool       { @@:(true) }
+            get_lives(): int       { @@:(self.lives_remaining) }
         }
 
         # ------------------------------------------------------------
@@ -160,11 +162,12 @@
             # for pedagogical clarity we'll let it be safe here.
             # The exercise section suggests adding the risk back.
 
-            can_fire(): bool    { @@:(false) }
-            can_be_hit(): bool  { @@:(false) }
-            is_visible(): bool  { @@:(false) }
-            is_alive(): bool    { @@:(true) }
-            get_lives(): int    { @@:(self.lives_remaining) }
+            can_fire(): bool       { @@:(false) }
+            can_be_hit(): bool     { @@:(false) }
+            can_hyperspace(): bool { @@:(false) }
+            is_visible(): bool     { @@:(false) }
+            is_alive(): bool       { @@:(true) }
+            get_lives(): int       { @@:(self.lives_remaining) }
         }
 
         # ------------------------------------------------------------
@@ -189,11 +192,12 @@
                         -> "lives remain" $Respawning
             }
 
-            can_fire(): bool    { @@:(false) }
-            can_be_hit(): bool  { @@:(false) }
-            is_visible(): bool  { @@:(true) }   # show explosion
-            is_alive(): bool    { @@:(false) }
-            get_lives(): int    { @@:(self.lives_remaining) }
+            can_fire(): bool       { @@:(false) }
+            can_be_hit(): bool     { @@:(false) }
+            can_hyperspace(): bool { @@:(false) }
+            is_visible(): bool     { @@:(true) }   # show explosion
+            is_alive(): bool       { @@:(false) }
+            get_lives(): int       { @@:(self.lives_remaining) }
         }
 
         # ------------------------------------------------------------
@@ -214,11 +218,12 @@
                     -> "invuln expired" $Alive
             }
 
-            can_fire(): bool    { @@:(true) }
-            can_be_hit(): bool  { @@:(false) }
-            is_visible(): bool  { @@:(true) }
-            is_alive(): bool    { @@:(true) }
-            get_lives(): int    { @@:(self.lives_remaining) }
+            can_fire(): bool       { @@:(true) }
+            can_be_hit(): bool     { @@:(false) }
+            can_hyperspace(): bool { @@:(false) }
+            is_visible(): bool     { @@:(true) }
+            is_alive(): bool       { @@:(true) }
+            get_lives(): int       { @@:(self.lives_remaining) }
         }
 
         # ------------------------------------------------------------
@@ -227,20 +232,24 @@
         $Dead {
             respawn() {
                 self.lives_remaining = self.starting_lives
+                self.hyperspaces_remaining = self.starting_hyperspaces
                 -> $Alive
             }
 
-            can_fire(): bool    { @@:(false) }
-            can_be_hit(): bool  { @@:(false) }
-            is_visible(): bool  { @@:(false) }
-            is_alive(): bool    { @@:(false) }
-            get_lives(): int    { @@:(0) }
+            can_fire(): bool       { @@:(false) }
+            can_be_hit(): bool     { @@:(false) }
+            can_hyperspace(): bool { @@:(false) }
+            is_visible(): bool     { @@:(false) }
+            is_alive(): bool       { @@:(false) }
+            get_lives(): int       { @@:(0) }
         }
 
     domain:
         host: Variant = host
         lives_remaining: int = 3
         starting_lives: int = 3
+        hyperspaces_remaining: int = 3
+        starting_hyperspaces: int = 3
 }
 
 
@@ -450,6 +459,11 @@
 
     operations:
         get_current_state_name(): String { @@:(@@:system.state.name) }
+        # Bullet pool cap (classic Asteroids: 4 on screen). Surfaced
+        # as operations so the driver can compose its fire gate without
+        # each state having to re-declare the query.
+        get_bullets_in_flight(): int { @@:(self.bullets_in_flight) }
+        get_max_bullets(): int       { @@:(self.max_bullets) }
 
     interface:
         # Lifecycle
@@ -465,6 +479,11 @@
         ship_hit_asteroid(index: int)
         bullet_hit_asteroid(index: int)
         ship_hyperspace()
+        # Driver fires these when a bullet enters/leaves the world.
+        # bullet_expired() covers both off-screen lifetime AND collision
+        # (the driver is closer to those events than the FSM is).
+        bullet_fired()
+        bullet_expired()
 
         # Queries
         get_score(): int
@@ -482,6 +501,7 @@
             $>() {
                 self.score = 0
                 self.wave = 1
+                self.bullets_in_flight = 0
             }
 
             start() {
@@ -508,6 +528,18 @@
             # ship-death or wave-break resumes there, not in $Playing.
             pause() {
                 push$ -> $Paused
+            }
+
+            # Bullet pool bookkeeping. Children of $InGame ($Playing,
+            # $ShipDying, $WaveClear) all forward to $^ for unhandled
+            # events, so bullet_fired/bullet_expired bubble here.
+            bullet_fired() {
+                self.bullets_in_flight = self.bullets_in_flight + 1
+            }
+
+            bullet_expired() {
+                if self.bullets_in_flight > 0:
+                    self.bullets_in_flight = self.bullets_in_flight - 1
             }
 
             get_score(): int        { @@:(self.score) }
@@ -644,6 +676,11 @@
         # Timing
         wave_timer: float = 0.0
         wave_pause: float = 2.0
+
+        # Bullet pool (classic Asteroids: 4 simultaneous bullets max).
+        # Incremented by bullet_fired(), decremented by bullet_expired().
+        bullets_in_flight: int = 0
+        max_bullets: int = 4
 
         # Last known court size (stashed by tick() for use in
         # enter handlers that spawn waves)

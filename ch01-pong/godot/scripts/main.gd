@@ -218,7 +218,8 @@ func _update_labels() -> void:
 
     match state:
         "AttractMode":
-            label_center.text = "P O N G\nPress any key" if int(flash_timer * 2) % 2 == 0 else "P O N G"
+            var sub: String = "Press any key  ·  first to %d" % fsm.get_winning_score()
+            label_center.text = "P O N G\n%s" % sub if int(flash_timer * 2) % 2 == 0 else "P O N G"
         "Serving":
             label_center.text = "Press SPACE to serve"
         "InPlay":

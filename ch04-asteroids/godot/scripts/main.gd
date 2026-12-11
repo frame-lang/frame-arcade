@@ -153,17 +153,19 @@ func _handle_input(delta: float) -> void:
             if ship_vel.length() > ship_max_speed:
                 ship_vel = ship_vel.normalized() * ship_max_speed
 
-    # Fire — the FSM owns the cooldown now (Ship.$Alive.$.cooldown).
-    # can_fire() already reflects whether the cooldown is ready, and
-    # ship.fire() below resets it when we actually spawn a bullet.
-    if fsm.ship.can_fire():
+    # Fire — Ship owns the cooldown (Ship.$Alive.$.cooldown), and
+    # AsteroidsGame owns the bullet pool cap (4 on screen). Both gates
+    # live in the FSM; the driver just composes them.
+    if fsm.ship.can_fire() and fsm.get_bullets_in_flight() < fsm.get_max_bullets():
         if Input.is_key_pressed(KEY_SPACE):
             _try_fire()
 
-    # Hyperspace (edge-detected to avoid repeated triggers)
+    # Hyperspace (edge-detected to avoid repeated triggers). Ship owns
+    # the 3-jumps-per-game cap; can_hyperspace() returns false once spent.
     if Input.is_key_pressed(KEY_H) and not _h_was_down:
         _h_was_down = true
-        fsm.ship_hyperspace()
+        if fsm.ship.can_hyperspace():
+            fsm.ship_hyperspace()
     elif not Input.is_key_pressed(KEY_H):
         _h_was_down = false
 
@@ -199,6 +201,14 @@ func reset_ship() -> void:
     ship_pos = court_size * 0.5
     ship_vel = Vector2.ZERO
     ship_angle = -PI * 0.5
+    # Tell the FSM each cleared bullet is gone so bullets_in_flight
+    # matches reality. Boot-time call has empty bullets, no-op. fsm
+    # may not exist yet during boot — guard accordingly.
+    if fsm:
+        var n: int = bullets.size()
+        while n > 0:
+            fsm.bullet_expired()
+            n -= 1
     bullets.clear()
 
 # Ship.$InHyperspace.$>() — pick a fresh location for the re-emergence.
@@ -221,13 +231,10 @@ func spawn_explosion() -> void:
 
 # ============================================================
 func _try_fire() -> void:
-    # Classic Asteroids: 4 bullets max on screen — a render-side
-    # concern (bullet pool size), not a state-machine rule.
-    if bullets.size() >= 4:
-        return
-    # FSM owns the cooldown — fire() resets Ship.$Alive's $.cooldown
-    # state-local; can_fire() above already gated us past the previous
-    # one. After this, can_fire() returns false until tick() drains it.
+    # Caller (_handle_input) has already checked the two FSM gates —
+    # Ship.can_fire() (cooldown) and bullets_in_flight < max_bullets
+    # (pool cap). Both rules live in the FSM now; the driver just
+    # tells it a bullet spawned.
     fsm.ship.fire()
     var dir := Vector2(cos(ship_angle), sin(ship_angle))
     var muzzle := ship_pos + dir * ship_size
@@ -236,6 +243,7 @@ func _try_fire() -> void:
         "vel": dir * bullet_speed + ship_vel,
         "life": 0.0,
     })
+    fsm.bullet_fired()
 
 func _update_bullets(delta: float) -> void:
     var i: int = bullets.size() - 1
@@ -251,6 +259,7 @@ func _update_bullets(delta: float) -> void:
         bullets[i] = b
         if b.life >= bullet_lifetime:
             bullets.remove_at(i)
+            fsm.bullet_expired()
         i -= 1
 
 # ============================================================
@@ -273,6 +282,7 @@ func _check_collisions() -> void:
         if hit >= 0:
             fsm.bullet_hit_asteroid(hit)
             bullets.remove_at(bi)
+            fsm.bullet_expired()
         bi -= 1
 
     # Ship vs. asteroids
@@ -289,8 +299,9 @@ func _check_collisions() -> void:
 
 # ============================================================
 func _update_labels() -> void:
-    label_hud.text = "SCORE  %05d     LIVES  %d     WAVE  %d     DIFF  %d" % [
-        fsm.get_score(), fsm.get_lives(), fsm.get_wave(), fsm.get_difficulty()]
+    label_hud.text = "SCORE  %05d     LIVES  %d     WAVE  %d     DIFF  %d     WARP  %d" % [
+        fsm.get_score(), fsm.get_lives(), fsm.get_wave(), fsm.get_difficulty(),
+        fsm.ship.get_hyperspaces_remaining()]
 
     match fsm.get_current_state_name():
         "Attract":
